@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import { proxyPost } from './landing-proxy.mjs';
 import { createServer } from 'http';
 import { createReadStream, existsSync, realpathSync, statSync } from 'fs';
 import { pipeline } from 'stream/promises';
@@ -93,26 +94,6 @@ function resolvePath(urlPath) {
   return target;
 }
 
-function readJsonBody(req) {
-  return new Promise((resolve, reject) => {
-    let raw = '';
-    req.on('data', (chunk) => {
-      raw += chunk;
-      if (raw.length > 1024 * 1024) {
-        reject(new Error('payload_too_large'));
-      }
-    });
-    req.on('end', () => {
-      try {
-        resolve(raw ? JSON.parse(raw) : {});
-      } catch {
-        reject(new Error('invalid_json'));
-      }
-    });
-    req.on('error', reject);
-  });
-}
-
 function canAcceptDemoRequest(req) {
   const client = req.socket.remoteAddress || 'unknown';
   const now = Date.now();
@@ -129,77 +110,16 @@ async function routeRequest(req, res) {
   withSecurityHeaders(res);
 
   if (req.method === 'POST' && req.url === '/api/demo-requests/') {
-    try {
-      const payload = await readJsonBody(req);
-      if (String(payload.website || '').trim()) {
-        res.statusCode = 201;
-        res.setHeader('Content-Type', 'application/json; charset=utf-8');
-        res.end(JSON.stringify({ ok: true, accepted: true }));
-        return;
-      }
-      if (!canAcceptDemoRequest(req)) {
-        res.statusCode = 429;
-        res.setHeader('Content-Type', 'application/json; charset=utf-8');
-        res.end(JSON.stringify({ ok: false, error: 'rate_limit_exceeded' }));
-        return;
-      }
-      if (!DEMO_REQUEST_PROXY_KEY) {
-        res.statusCode = 503;
-        res.setHeader('Content-Type', 'application/json; charset=utf-8');
-        res.end(JSON.stringify({ ok: false, error: 'demo_request_proxy_not_configured' }));
-        return;
-      }
-
-      const upstream = await fetch(DEMO_REQUEST_PROXY_URL, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-API-Key': DEMO_REQUEST_PROXY_KEY,
-        },
-        body: JSON.stringify(payload),
-      });
-      const responseBody = await upstream.text();
-      res.statusCode = upstream.status;
-      res.setHeader('Content-Type', 'application/json; charset=utf-8');
-      res.end(responseBody || JSON.stringify({ ok: upstream.ok }));
-    } catch {
-      res.statusCode = 400;
-      res.setHeader('Content-Type', 'application/json; charset=utf-8');
-      res.end(JSON.stringify({ ok: false, error: 'invalid_demo_request' }));
-    }
-    return;
+    return proxyPost(req, res, {
+      url: DEMO_REQUEST_PROXY_URL, key: DEMO_REQUEST_PROXY_KEY,
+      missingKey: 'demo_request_proxy_not_configured', accept: canAcceptDemoRequest,
+    });
   }
 
   if (req.method === 'POST' && req.url === '/api/landing-analytics/events/') {
-    try {
-      const payload = await readJsonBody(req);
-      if (!ANALYTICS_PROXY_KEY) {
-        res.statusCode = 503;
-        res.setHeader('Content-Type', 'application/json; charset=utf-8');
-        res.end(JSON.stringify({ ok: false, error: 'analytics_proxy_not_configured' }));
-        return;
-      }
-
-      const upstream = await fetch(ANALYTICS_PROXY_URL, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-API-Key': ANALYTICS_PROXY_KEY,
-        },
-        body: JSON.stringify(payload),
-      });
-
-      const text = await upstream.text();
-      res.statusCode = upstream.status;
-      res.setHeader('Content-Type', 'application/json; charset=utf-8');
-      res.end(text || JSON.stringify({ ok: upstream.ok }));
-      return;
-    } catch (error) {
-      res.statusCode = 400;
-      res.setHeader('Content-Type', 'application/json; charset=utf-8');
-      res.end(JSON.stringify({ ok: false, error: 'proxy_failed' }));
-      return;
-    }
+    return proxyPost(req, res, {
+      url: ANALYTICS_PROXY_URL, key: ANALYTICS_PROXY_KEY, missingKey: 'analytics_proxy_not_configured',
+    });
   }
 
   const rawPath = req.url.split('?')[0];
