@@ -1,48 +1,36 @@
 name: Landing CI
-
 on:
   push:
-    branches:
-      - master
-      - development
+    branches: [master, development, feature/productized-landing-architecture]
   pull_request:
-
+permissions:
+  contents: read
 jobs:
   build-and-smoke:
-    name: Build and Smoke Test
     runs-on: ubuntu-latest
-
+    timeout-minutes: 12
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Setup Node
-        uses: actions/setup-node@v4
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
         with:
-          node-version: "20"
-
-      - name: Install dependencies
-        run: npm install
-
-      - name: Start server
+          node-version: '24'
+          cache: npm
+      - run: npm ci
+      - name: Build from source
         run: |
-          node server.mjs > server.log 2>&1 &
-          echo $! > server.pid
-
-      - name: Wait for server and run smoke checks
+          mv dist "$RUNNER_TEMP/tracked-dist"
+          npm run build
+          test -s dist/index.html
+      - run: npm run test:server
+      - run: npx --no-install playwright install --with-deps chromium
+      - name: Smoke and browser tests on the compiled site
+        env:
+          HOST: 127.0.0.1
+          LANDING_QA_URL: http://127.0.0.1:4173
         run: |
-          for i in $(seq 1 20); do
-            if curl -fsS http://127.0.0.1:4173/ >/dev/null; then
-              break
-            fi
-            sleep 1
-          done
-          curl -fsS http://127.0.0.1:4173/ >/dev/null
-          curl -fsS http://127.0.0.1:4173/isosmart.html >/dev/null
-
-      - name: Stop server
-        if: always()
-        run: |
-          if [ -f server.pid ]; then
-            kill "$(cat server.pid)" || true
-          fi
+          node server.mjs &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true; wait "$pid" || true' EXIT
+          curl -fsS --retry 10 --retry-connrefused "$LANDING_QA_URL/" >/dev/null
+          test "$(curl -s -o /dev/null -w '%{http_code}' "$LANDING_QA_URL/isosmart.html")" = 301
+          npm run qa:screenshots
