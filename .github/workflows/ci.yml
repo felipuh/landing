@@ -18,6 +18,7 @@ jobs:
       - run: npm ci
       - run: test ! -e dist && npm run build
       - run: npm run test:server
+      - run: npx --no-install playwright install --with-deps chromium
       - name: Smoke both historical pages and their assets
         env:
           HOST: 127.0.0.1
@@ -28,3 +29,4 @@ jobs:
           for asset in index.html isosmart.html static/landing.css static/landing.js static/vendor/sweetalert2.all.min.js static/vendor/sweetalert2.min.css; do
             curl -fsS --retry 10 --retry-connrefused "http://127.0.0.1:4173/$asset" | cmp "$asset" -
           done
+          npx --no-install playwright test tests/landing.visual.spec.ts

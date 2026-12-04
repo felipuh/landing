@@ -6,3 +6,4 @@ node_modules/
 !.env.example
 .runtime_logs/autostart/*.log
 dist/
+test-results/
