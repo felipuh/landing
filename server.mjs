@@ -1,13 +1,30 @@
 import 'dotenv/config';
+import { createLimiter, identifyClient } from './rate-limit.mjs';
+import { proxyPost } from './landing-proxy.mjs';
 import { createServer } from 'http';
-import { createReadStream, existsSync, statSync } from 'fs';
-import { extname, join, normalize } from 'path';
+import { createReadStream, existsSync, realpathSync, statSync } from 'fs';
+import { pipeline } from 'stream/promises';
+import { extname, isAbsolute, join, relative, resolve, sep } from 'path';
 import { cwd, env } from 'process';
 
 const PORT = Number(env.PORT || 4173);
-const ROOT = cwd();
+const HOST = env.HOST || '0.0.0.0';
+const PROJECT_ROOT = cwd();
+const ROOT = join(PROJECT_ROOT, 'dist');
+if (!existsSync(ROOT) || !statSync(ROOT).isDirectory()) {
+  throw new Error('static_build_not_found');
+}
+const CANONICAL_ROOT = realpathSync(ROOT);
 const ANALYTICS_PROXY_URL = env.ADMINAPPS_ANALYTICS_ENDPOINT || 'http://127.0.0.1:8000/api/integration/landing-analytics/events/';
 const ANALYTICS_PROXY_KEY = env.LANDING_ANALYTICS_API_KEY || '';
+const DEMO_REQUEST_PROXY_URL = env.ADMINAPPS_DEMO_REQUEST_ENDPOINT || 'http://127.0.0.1:8000/api/integration/demo-requests/';
+const DEMO_REQUEST_PROXY_KEY = env.LANDING_DEMO_API_KEY || '';
+const demoLimiter = createLimiter();
+const clientIdentity = identifyClient(env.LANDING_TRUSTED_PROXIES);
+setInterval(demoLimiter.sweep, 60000).unref();
+
+const publicPaths = new Set(['index.html', 'isosmart.html', 'static/landing.js', 'static/landing.css',
+  'static/vendor/sweetalert2.all.min.js', 'static/vendor/sweetalert2.min.css']);
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -20,95 +37,86 @@ const MIME_TYPES = {
   '.jpeg': 'image/jpeg',
   '.webp': 'image/webp',
   '.ico': 'image/x-icon',
+  '.ttf': 'font/ttf',
   '.woff': 'font/woff',
   '.woff2': 'font/woff2',
 };
 
-function withSecurityHeaders(req, res) {
+function withSecurityHeaders(res) {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('X-Frame-Options', 'DENY');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
   res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
-  if (env.LANDING_ENABLE_COOP === '1' || req.headers['x-forwarded-proto'] === 'https') {
-    res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
-  }
+  res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
   res.setHeader(
     'Content-Security-Policy',
     "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
   );
 }
 
+class HttpError extends Error {
+  constructor(statusCode) {
+    super(`http_${statusCode}`);
+    this.statusCode = statusCode;
+  }
+}
+
+function isWithinRoot(target) {
+  const pathFromRoot = relative(CANONICAL_ROOT, target);
+  return pathFromRoot === '' || (
+    pathFromRoot !== '..' &&
+    !pathFromRoot.startsWith(`..${sep}`) &&
+    !isAbsolute(pathFromRoot)
+  );
+}
+
 function resolvePath(urlPath) {
-  const safePath = normalize(decodeURIComponent(urlPath)).replace(/^\.+/, '');
-  const target = join(ROOT, safePath);
-  if (!target.startsWith(ROOT)) {
-    return null;
+  let decodedPath;
+  try {
+    decodedPath = decodeURIComponent(urlPath);
+  } catch {
+    throw new HttpError(400);
+  }
+
+  if (!decodedPath.startsWith('/') || decodedPath.includes('\0') || decodedPath.includes('\\')) {
+    throw new HttpError(400);
+  }
+  if (decodedPath.split('/').some((part) => part.startsWith('.'))) {
+    throw new HttpError(403);
+  }
+
+  if (/%2f/i.test(urlPath) || decodedPath.includes('//')) throw new HttpError(400);
+  const target = resolve(CANONICAL_ROOT, `.${decodedPath}`);
+  if (!isWithinRoot(target)) {
+    throw new HttpError(403);
+  }
+  if (existsSync(target) && realpathSync(target) !== target) {
+    throw new HttpError(403);
   }
   return target;
 }
 
-function readJsonBody(req) {
-  return new Promise((resolve, reject) => {
-    let raw = '';
-    req.on('data', (chunk) => {
-      raw += chunk;
-      if (raw.length > 1024 * 1024) {
-        reject(new Error('payload_too_large'));
-      }
-    });
-    req.on('end', () => {
-      try {
-        resolve(raw ? JSON.parse(raw) : {});
-      } catch {
-        reject(new Error('invalid_json'));
-      }
-    });
-    req.on('error', reject);
-  });
-}
+async function routeRequest(req, res) {
+  withSecurityHeaders(res);
 
-createServer(async (req, res) => {
-  withSecurityHeaders(req, res);
+  if (req.method === 'POST' && req.url === '/api/demo-requests/') {
+    return proxyPost(req, res, {
+      url: DEMO_REQUEST_PROXY_URL, key: DEMO_REQUEST_PROXY_KEY,
+      missingKey: 'demo_request_proxy_not_configured', accept: req => demoLimiter.allow(clientIdentity(req)),
+    });
+  }
 
   if (req.method === 'POST' && req.url === '/api/landing-analytics/events/') {
-    try {
-      const payload = await readJsonBody(req);
-      if (!ANALYTICS_PROXY_KEY) {
-        res.statusCode = 503;
-        res.setHeader('Content-Type', 'application/json; charset=utf-8');
-        res.end(JSON.stringify({ ok: false, error: 'analytics_proxy_not_configured' }));
-        return;
-      }
-
-      const upstream = await fetch(ANALYTICS_PROXY_URL, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-API-Key': ANALYTICS_PROXY_KEY,
-        },
-        body: JSON.stringify(payload),
-      });
-
-      const text = await upstream.text();
-      res.statusCode = upstream.status;
-      res.setHeader('Content-Type', 'application/json; charset=utf-8');
-      res.end(text || JSON.stringify({ ok: upstream.ok }));
-      return;
-    } catch (error) {
-      res.statusCode = 400;
-      res.setHeader('Content-Type', 'application/json; charset=utf-8');
-      res.end(JSON.stringify({ ok: false, error: error.message || 'proxy_failed' }));
-      return;
-    }
+    return proxyPost(req, res, {
+      url: ANALYTICS_PROXY_URL, key: ANALYTICS_PROXY_KEY, missingKey: 'analytics_proxy_not_configured',
+    });
   }
 
   const rawPath = req.url.split('?')[0];
-  const requestPath = rawPath === '/' ? '/index.html' : rawPath;
-  const filePath = resolvePath(requestPath);
-
-  if (!filePath || !existsSync(filePath) || statSync(filePath).isDirectory()) {
-    res.statusCode = 404;
-    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+  const filePath = resolvePath(rawPath === '/' ? '/index.html' : rawPath);
+  const publicAsset = publicPaths.has(relative(CANONICAL_ROOT, filePath));
+  if (!publicAsset || !existsSync(filePath) || !statSync(filePath).isFile()) {
+    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
     res.end('Not Found');
     return;
   }
@@ -121,7 +129,26 @@ createServer(async (req, res) => {
   } else {
     res.setHeader('Cache-Control', 'public, max-age=3600');
   }
-  createReadStream(filePath).pipe(res);
-}).listen(PORT, '0.0.0.0', () => {
-  console.log(`Landing running on http://0.0.0.0:${PORT}`);
+  await pipeline(createReadStream(filePath), res);
+}
+
+function sendError(res, statusCode) {
+  if (res.headersSent || res.writableEnded) {
+    if (!res.writableEnded) res.destroy();
+    return;
+  }
+  withSecurityHeaders(res);
+  res.statusCode = statusCode;
+  res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+  res.end(statusCode === 400 ? 'Bad Request' : statusCode === 403 ? 'Forbidden' : 'Internal Server Error');
+}
+
+createServer((req, res) => {
+  routeRequest(req, res).catch((error) => {
+    const statusCode = error instanceof HttpError ? error.statusCode : 500;
+    if (statusCode === 500) console.error('request_failed');
+    sendError(res, statusCode);
+  });
+}).listen(PORT, HOST, () => {
+  console.log(`Landing running on http://${HOST}:${PORT}`);
 });

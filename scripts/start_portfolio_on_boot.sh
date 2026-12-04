@@ -180,6 +180,6 @@ start_process \
   "landing" \
   "$BASE_DIR/landing" \
   "node server.mjs|PORT=4173 npm run dev" \
-  "PORT=4173 npm run dev"
+  "HOST=127.0.0.1 LANDING_TRUSTED_PROXIES=127.0.0.1 PORT=4173 npm run dev"
 
 log "Autostart finalizado."

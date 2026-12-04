@@ -1,48 +1,30 @@
 name: Landing CI
-
 on:
   push:
-    branches:
-      - master
-      - development
+    branches: [master, development]
   pull_request:
-
+permissions:
+  contents: read
 jobs:
   build-and-smoke:
-    name: Build and Smoke Test
     runs-on: ubuntu-latest
-
+    timeout-minutes: 5
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Setup Node
-        uses: actions/setup-node@v4
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
         with:
-          node-version: "20"
-
-      - name: Install dependencies
-        run: npm install
-
-      - name: Start server
+          node-version: '24'
+          cache: npm
+      - run: npm ci
+      - run: test ! -e dist && npm run build
+      - run: npm run test:server
+      - name: Smoke both historical pages and their assets
+        env:
+          HOST: 127.0.0.1
         run: |
-          node server.mjs > server.log 2>&1 &
-          echo $! > server.pid
-
-      - name: Wait for server and run smoke checks
-        run: |
-          for i in $(seq 1 20); do
-            if curl -fsS http://127.0.0.1:4173/ >/dev/null; then
-              break
-            fi
-            sleep 1
+          node server.mjs &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true; wait "$pid" || true' EXIT
+          for asset in index.html isosmart.html static/landing.css static/landing.js static/vendor/sweetalert2.all.min.js static/vendor/sweetalert2.min.css; do
+            curl -fsS --retry 10 --retry-connrefused "http://127.0.0.1:4173/$asset" | cmp "$asset" -
           done
-          curl -fsS http://127.0.0.1:4173/ >/dev/null
-          curl -fsS http://127.0.0.1:4173/isosmart.html >/dev/null
-
-      - name: Stop server
-        if: always()
-        run: |
-          if [ -f server.pid ]; then
-            kill "$(cat server.pid)" || true
-          fi

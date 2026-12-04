@@ -5,7 +5,11 @@
 	"description": "Landing comercial de Smart3AI e ISO Smart",
 	"scripts": {
 		"dev": "node server.mjs",
-		"start": "node server.mjs"
+		"start": "node server.mjs",
+		"build": "node --check static/landing.js && node scripts/build-static.mjs",
+		"predev": "npm run build",
+		"prestart": "npm run build",
+		"test:server": "node --test tests/*.test.mjs"
 	},
 	"dependencies": {
 		"dotenv": "^17.4.2",
