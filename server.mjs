@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import { createLimiter, identifyClient } from './rate-limit.mjs';
 import { proxyPost } from './landing-proxy.mjs';
 import { createServer } from 'http';
 import { createReadStream, existsSync, realpathSync, statSync } from 'fs';
@@ -18,9 +19,9 @@ const ANALYTICS_PROXY_URL = env.ADMINAPPS_ANALYTICS_ENDPOINT || 'http://127.0.0.
 const ANALYTICS_PROXY_KEY = env.LANDING_ANALYTICS_API_KEY || '';
 const DEMO_REQUEST_PROXY_URL = env.ADMINAPPS_DEMO_REQUEST_ENDPOINT || 'http://127.0.0.1:8000/api/integration/demo-requests/';
 const DEMO_REQUEST_PROXY_KEY = env.LANDING_DEMO_API_KEY || '';
-const DEMO_REQUEST_WINDOW_MS = 15 * 60 * 1000;
-const DEMO_REQUEST_LIMIT = 5;
-const demoRequestAttempts = new Map();
+const demoLimiter = createLimiter();
+const clientIdentity = identifyClient(env.LANDING_TRUSTED_PROXIES);
+setInterval(demoLimiter.sweep, 60000).unref();
 
 const SPA_ROUTES = new Set(['/', '/inicio', '/medsupplier', '/medsupplier.html']);
 
@@ -94,25 +95,13 @@ function resolvePath(urlPath) {
   return target;
 }
 
-function canAcceptDemoRequest(req) {
-  const client = req.socket.remoteAddress || 'unknown';
-  const now = Date.now();
-  const recent = (demoRequestAttempts.get(client) || []).filter(
-    (timestamp) => now - timestamp < DEMO_REQUEST_WINDOW_MS,
-  );
-  if (recent.length >= DEMO_REQUEST_LIMIT) return false;
-  recent.push(now);
-  demoRequestAttempts.set(client, recent);
-  return true;
-}
-
 async function routeRequest(req, res) {
   withSecurityHeaders(res);
 
   if (req.method === 'POST' && req.url === '/api/demo-requests/') {
     return proxyPost(req, res, {
       url: DEMO_REQUEST_PROXY_URL, key: DEMO_REQUEST_PROXY_KEY,
-      missingKey: 'demo_request_proxy_not_configured', accept: canAcceptDemoRequest,
+      missingKey: 'demo_request_proxy_not_configured', accept: req => demoLimiter.allow(clientIdentity(req)),
     });
   }
 

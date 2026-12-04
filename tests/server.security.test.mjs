@@ -60,7 +60,7 @@ before(async () => {
   port = await availablePort();
   child = spawn(process.execPath, ['server.mjs'], {
     cwd: new URL('..', import.meta.url),
-    env: { ...process.env, HOST: '127.0.0.1', PORT: String(port) },
+    env: { ...process.env, HOST: '127.0.0.1', PORT: String(port), LANDING_TRUSTED_PROXIES: '127.0.0.1', LANDING_DEMO_API_KEY: '' },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   child.stderr.on('data', (chunk) => { stderr += chunk; });
@@ -136,4 +136,13 @@ test('only product routes receive the SPA shell', async () => {
     assert.equal((await get(path)).status, expected, path);
     await assertStillHealthy();
   }
+});
+
+test('demo quota is independent per trusted X-Real-IP and ignores forwarded chains', async () => {
+  const submit = (client, forwarded) => fetch(`http://127.0.0.1:${port}/api/demo-requests/`, {
+    method: 'POST', body: '{}', headers: { 'X-Real-IP': client, 'X-Forwarded-For': forwarded },
+  });
+  for (let i = 0; i < 5; i++) assert.equal((await submit('192.0.2.1', 'unknown')).status, 503);
+  assert.equal((await submit('192.0.2.1', '192.0.2.3')).status, 429);
+  assert.equal((await submit('192.0.2.2', 'unknown')).status, 503);
 });
