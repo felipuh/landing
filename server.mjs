@@ -21,6 +21,8 @@ const DEMO_REQUEST_WINDOW_MS = 15 * 60 * 1000;
 const DEMO_REQUEST_LIMIT = 5;
 const demoRequestAttempts = new Map();
 
+const SPA_ROUTES = new Set(['/', '/inicio', '/medsupplier', '/medsupplier.html']);
+
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
@@ -76,15 +78,16 @@ function resolvePath(urlPath) {
   if (!decodedPath.startsWith('/') || decodedPath.includes('\0') || decodedPath.includes('\\')) {
     throw new HttpError(400);
   }
-  if (decodedPath.split('/').includes('..')) {
+  if (decodedPath.split('/').some((part) => part.startsWith('.'))) {
     throw new HttpError(403);
   }
 
+  if (/%2f/i.test(urlPath) || decodedPath.includes('//')) throw new HttpError(400);
   const target = resolve(CANONICAL_ROOT, `.${decodedPath}`);
   if (!isWithinRoot(target)) {
     throw new HttpError(403);
   }
-  if (existsSync(target) && !isWithinRoot(realpathSync(target))) {
+  if (existsSync(target) && realpathSync(target) !== target) {
     throw new HttpError(403);
   }
   return target;
@@ -207,17 +210,14 @@ async function routeRequest(req, res) {
     return;
   }
 
-  const requestPath = rawPath === '/' ? '/index.html' : rawPath;
-  let filePath = resolvePath(requestPath);
-
-  if (!filePath || !existsSync(filePath) || statSync(filePath).isDirectory()) {
-    filePath = resolvePath('/index.html');
-    if (!filePath || !existsSync(filePath)) {
-      res.statusCode = 404;
-      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
-      res.end('Not Found');
-      return;
-    }
+  const filePath = resolvePath(SPA_ROUTES.has(rawPath) ? '/index.html' : rawPath);
+  const publicAsset = filePath === join(CANONICAL_ROOT, 'index.html') ||
+    (Object.hasOwn(MIME_TYPES, extname(filePath).toLowerCase()) &&
+      !['.html', '.json'].includes(extname(filePath).toLowerCase()));
+  if (!publicAsset || !existsSync(filePath) || !statSync(filePath).isFile()) {
+    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('Not Found');
+    return;
   }
 
   const extension = extname(filePath).toLowerCase();

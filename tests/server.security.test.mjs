@@ -104,7 +104,7 @@ test('encoded traversal and unexpected separators never expose files outside dis
 });
 
 test('a static-root symlink cannot expose an outside file', async () => {
-  const linkName = `.security-test-outside-${process.pid}`;
+  const linkName = `security-test-outside-${process.pid}.svg`;
   const linkPath = resolve('dist', linkName);
   symlinkSync(resolve('package.json'), linkPath);
   try {
@@ -128,4 +128,12 @@ test('concurrent malformed requests remain isolated and valid traffic continues'
   assert.ok(validResponses.every((response) => response.status === 200));
   assert.ok(validResponses.every((response) => /<!doctype html>/i.test(response.body)));
   assert.equal(stderr, '');
+});
+
+test('only product routes receive the SPA shell', async () => {
+  for (const [path, expected] of [['/.env', 403], ['/package.json', 404], ['/server.mjs', 404],
+    ['/assets/missing.js', 404], ['/unknown', 404], ['/assets%2flogo.svg', 400]]) {
+    assert.equal((await get(path)).status, expected, path);
+    await assertStillHealthy();
+  }
 });
